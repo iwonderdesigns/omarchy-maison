@@ -1,0 +1,119 @@
+# What maison saves. To change it, copy this file to ~/.config/maison/maison.toml
+# and edit the copy: it replaces this one completely.
+#
+# Every path is relative to your home folder. Folders are saved with everything
+# in them, and * works as in the shell.
+
+include = [
+  # Desktop
+  ".config/hypr",
+  ".config/omarchy",
+  ".config/uwsm",
+  ".config/autostart",
+  ".config/mimeapps.list",
+  ".config/hyprland-mimeapps.list",
+  ".config/xdg-terminals.list",
+  ".config/xdg-desktop-portal",
+  ".config/hyprland-preview-share-picker",
+  ".config/qtengine",
+  ".config/fontconfig",
+  ".config/fcitx5",
+  ".config/menus",
+  ".config/wireplumber",
+  ".local/state/omarchy/toggles/hypr",
+  ".local/state/omarchy/defaults",
+  ".local/share/applications",
+
+  # Terminals and shell
+  ".bashrc",
+  ".bash_profile",
+  ".profile",
+  ".XCompose",
+  ".config/ghostty",
+  ".config/foot",
+  ".config/kitty",
+  ".config/alacritty",
+  ".config/tmux",
+  ".config/starship.toml",
+  ".config/btop",
+  ".config/lazygit",
+  ".config/mise",
+  ".config/git",
+
+  # Apps
+  ".config/vicinae/settings.json",
+  ".config/herdr/config.toml",
+  ".config/herdr-app/keys.json",
+  ".config/herdr-app/settings.json",
+  ".config/herdr-app/layouts",
+  # Mods come with Herdr. Add your own as ".config/herdr-app/mods/<name>".
+  ".config/herdr-app/themes",
+  ".config/superwhisper/preferences.json",
+  ".config/superwhisper/shortcuts.lua",
+  ".config/superwhisper/settings",
+  ".config/Code/User/settings.json",
+  ".config/Code/User/keybindings.json",
+  ".config/Code/User/snippets",
+  ".config/zed/settings.json",
+  ".config/zed/keymap.json",
+  ".config/nvim",
+  ".config/folio",
+  ".config/omacom",
+  ".config/Omacom",
+  ".config/opencode/opencode.json",
+  ".config/opencode/tui.jsonc",
+  ".config/chromium-flags.conf",
+  ".config/chrome-flags.conf",
+
+  # maison's own settings
+  ".config/maison",
+]
+
+# Never saved, wherever they are. A pattern without a slash matches any file or
+# folder name.
+exclude = [
+  "*.bak", "*.bak.*", "*-backup*", "*.log", "*.lock", "*.pid", "*.sock", "*.sample",
+  "*.db", "*.db-*", "*.cache", "cached_layouts", "node_modules", "__pycache__", ".git",
+  # Credentials
+  ".ssh", ".gnupg", "keyrings", "*credential*", "*.pem", "*.key", "id_rsa*", "id_ed25519*",
+  ".env", ".env.*", "auth.json", "hosts.yml",
+  # Tied to one browser or mail profile
+  "chrome-*-Default.desktop", "userapp-*.desktop",
+]
+
+# Folders that may be Git checkouts. One that is unmodified and pushed is saved
+# as its address and commit, and downloaded again on load. Any other is saved as
+# plain files.
+repos = [
+  ".config/omarchy/plugins/*",
+  ".config/omarchy/themes/*",
+  ".oh-my-bash",
+]
+
+# Desktop settings kept outside files.
+gsettings = [
+  "org.gnome.desktop.interface font-name",
+  "org.gnome.desktop.interface document-font-name",
+  "org.gnome.desktop.interface cursor-theme",
+]
+
+# Files that look like they hold a secret but don't.
+allow_secrets = []
+
+# Saved, but loaded only with --include-hardware.
+[hardware]
+files = [
+  ".config/hypr/monitors.lua",
+  ".local/state/omarchy/monitors/*",
+]
+packages = [
+  "*-ucode", "linux", "linux-*", "nvidia*", "*-nvidia*", "vulkan-*", "intel-*", "vpl-gpu-rt",
+  "displaylink", "evdi*", "*-dkms", "sof-firmware", "libfprint*", "fprintd", "asdcontrol",
+  "*xpadneo*", "efibootmgr", "omarchy-boot-*", "limine*",
+]
+
+# Text inside a file that depends on the hardware. Without --include-hardware,
+# load keeps it only if the file on this machine already has it.
+[[hardware.text]]
+file = ".config/hypr/input.lua"
+text = ",altwin:swap_alt_win"

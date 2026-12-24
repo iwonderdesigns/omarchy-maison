@@ -1,0 +1,847 @@
+#!/usr/bin/env python3
+"""maison: save an Omarchy setup to a file or a GitHub repo, and load it elsewhere."""
+
+import argparse
+import difflib
+import fnmatch
+import glob
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import tomllib
+from pathlib import Path, PurePosixPath
+
+VERSION = "0.1.0"
+FORMAT = 1
+MANIFEST = "maison.json"
+MAX_FILE = 10 * 1024 * 1024
+HERE = Path(__file__).resolve().parent
+# scripts/build.sh puts maison.default.toml here, so the built file stands alone.
+DEFAULT_CONFIG = None
+
+
+def default_config():
+    return DEFAULT_CONFIG if DEFAULT_CONFIG is not None else (HERE / "maison.default.toml").read_text()
+
+SECRET_PATTERNS = [
+    ("private key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("GitHub token", re.compile(r"\b(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})")),
+    ("API key", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}")),
+    ("Slack token", re.compile(r"\bxox[abeoprs]-[A-Za-z0-9-]{10,}")),
+    ("AWS key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("Google key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}")),
+    ("password in a URL", re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s/:@\"']+:[^\s/@\"'$]{6,}@")),
+    ("password or token", re.compile(
+        r"(?i)(?:password|passwd|secret|token|api[_-]?key)[\"']?\s*[:=]\s*[\"']?(?=[A-Za-z_/+=-]*\d)[A-Za-z0-9_/+=-]{16,}")),
+]
+
+# Load never writes here, whatever a saved setup contains.
+PROTECTED = (".ssh", ".gnupg", ".local/share/keyrings", ".config/gh", ".local/state/maison")
+
+PACKAGE_NAME = re.compile(r"^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*$")
+EXTENSION_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*\.[A-Za-z0-9][A-Za-z0-9._-]*$")
+REPO_URL = re.compile(r"^(https://|ssh://[A-Za-z0-9]|git@[A-Za-z0-9.-]+:)[^\s]+$")
+REMOTE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._][A-Za-z0-9._-]*$")
+
+
+class Failure(Exception):
+    """Something the person needs to know about; shown without a traceback."""
+
+
+def say(text=""):
+    print(text, flush=True)
+
+
+def warn(text):
+    print(f"warning: {text}", file=sys.stderr, flush=True)
+
+
+def run(*args, check=False, env=None, cwd=None):
+    try:
+        result = subprocess.run(
+            [str(a) for a in args], text=True, capture_output=True, stdin=subprocess.DEVNULL,
+            env={**os.environ, **(env or {})}, cwd=cwd)
+    except FileNotFoundError:
+        result = subprocess.CompletedProcess(args, 127, "", f"{args[0]} is not installed")
+    if check and result.returncode:
+        raise Failure(f"{' '.join(map(str, args[:3]))} failed: {(result.stderr or result.stdout).strip()}")
+    return result
+
+
+def lines_of(*args):
+    result = run(*args)
+    return result.stdout.split() if result.returncode == 0 else []
+
+
+def confirm(question, yes):
+    if yes:
+        return True
+    if not sys.stdin.isatty():
+        raise Failure("this needs a yes or no; run it in a terminal, or add --yes")
+    return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+
+
+def matches(rel, patterns):
+    parts = PurePosixPath(rel).parts
+    for pattern in patterns:
+        if "/" in pattern:
+            if fnmatch.fnmatchcase(rel, pattern) or fnmatch.fnmatchcase(rel, pattern + "/*"):
+                return True
+        elif any(fnmatch.fnmatchcase(part, pattern) for part in parts):
+            return True
+    return False
+
+
+class Machine:
+    """The home folder being read or written, and the desktop around it."""
+
+    def __init__(self, home=None):
+        real = Path.home().resolve()
+        self.home = Path(home).resolve() if home else real
+        # With --home, only files are touched: no packages, settings or reloads.
+        self.live = self.home == real
+        self.state = self.home / ".local/state/maison"
+        self.config_path = self.home / ".config/maison/maison.toml"
+
+    def config(self):
+        path = self.config_path
+        try:
+            config = tomllib.loads(path.read_text() if path.is_file() else default_config())
+        except (OSError, tomllib.TOMLDecodeError) as error:
+            raise Failure(f"can't read {path}: {error}")
+        for key in ("include", "exclude", "repos", "gsettings", "allow_secrets"):
+            config.setdefault(key, [])
+        config.setdefault("hardware", {})
+        for key in ("files", "packages", "text"):
+            config["hardware"].setdefault(key, [])
+        return config
+
+    def theme(self):
+        path = self.home / ".local/state/omarchy/current/theme.name"
+        return path.read_text().strip() if path.is_file() else None
+
+    def gsettings(self, names):
+        found = {}
+        for name in names:
+            result = run("gsettings", "get", *name.split())
+            if result.returncode == 0:
+                found[name] = result.stdout.strip()
+        return found
+
+
+# --------------------------------------------------------------------- bundles
+
+class Bundle:
+    """A saved setup: a manifest, and the contents of each file by path."""
+
+    def __init__(self, manifest, contents):
+        self.manifest = manifest
+        self.contents = contents
+
+    def manifest_bytes(self):
+        return (json.dumps(self.manifest, indent=2, sort_keys=True) + "\n").encode()
+
+    def write_file(self, path):
+        path = Path(path).expanduser()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".maison-")
+        try:
+            with os.fdopen(fd, "wb") as raw, tarfile.open(fileobj=raw, mode="w:gz") as archive:
+                for name, data in [(MANIFEST, self.manifest_bytes())] + [
+                        (f"home/{rel}", data) for rel, data in sorted(self.contents.items())]:
+                    info = tarfile.TarInfo(name)
+                    info.size, info.mode, info.mtime = len(data), 0o600, int(time.time())
+                    archive.addfile(info, io.BytesIO(data))
+            os.replace(temporary, path)
+        except BaseException:
+            Path(temporary).unlink(missing_ok=True)
+            raise
+
+    def write_folder(self, folder):
+        shutil.rmtree(folder / "home", ignore_errors=True)
+        (folder / MANIFEST).write_bytes(self.manifest_bytes())
+        for rel, data in self.contents.items():
+            target = folder / "home" / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+
+    @classmethod
+    def read_file(cls, path):
+        path = Path(path).expanduser()
+        raw = {}
+        try:
+            with tarfile.open(path, "r:gz") as archive:
+                # Read into memory rather than unpacked, so no name in the
+                # archive can place a file anywhere.
+                for member in archive:
+                    if member.isfile():
+                        if member.size > MAX_FILE:
+                            raise Failure(f"{member.name} in {path} is too large")
+                        raw[member.name] = archive.extractfile(member).read()
+        except FileNotFoundError:
+            raise Failure(f"{path} doesn't exist")
+        except (OSError, EOFError, tarfile.TarError) as error:
+            raise Failure(f"{path} isn't a maison file: {error}")
+        return cls.parse(raw, str(path))
+
+    @classmethod
+    def read_folder(cls, folder, label):
+        raw = {}
+        manifest = folder / MANIFEST
+        if manifest.is_file() and not manifest.is_symlink():
+            raw[MANIFEST] = manifest.read_bytes()
+        for base, _, names in os.walk(folder / "home"):
+            for name in names:
+                path = Path(base) / name
+                if path.is_file() and not path.is_symlink():
+                    raw[path.relative_to(folder).as_posix()] = path.read_bytes()
+        return cls.parse(raw, label)
+
+    @classmethod
+    def parse(cls, raw, label):
+        if MANIFEST not in raw:
+            raise Failure(f"{label} isn't a saved setup: it has no {MANIFEST}")
+        try:
+            manifest = json.loads(raw[MANIFEST])
+            if not isinstance(manifest, dict):
+                raise ValueError("not an object")
+            if manifest.get("format") != FORMAT:
+                raise Failure(f"{label} was saved in format {manifest.get('format')}; this maison reads {FORMAT}")
+            for key, kind in (("files", dict), ("links", dict), ("repos", dict), ("gsettings", dict),
+                              ("packages", list), ("aur", list), ("extensions", list)):
+                if not isinstance(manifest.get(key), kind):
+                    raise ValueError(f"{key} is missing or malformed")
+            if not isinstance(manifest.get("home"), str) or not manifest["home"].startswith("/"):
+                raise ValueError("home is missing or malformed")
+            contents = {}
+            for rel, info in manifest["files"].items():
+                check_path(rel)
+                int(info["mode"], 8)
+                contents[rel] = raw[f"home/{rel}"]
+            for rel, target in manifest["links"].items():
+                check_path(rel)
+                if not isinstance(target, str) or not target:
+                    raise ValueError(f"bad link {rel}")
+            for rel, repo in manifest["repos"].items():
+                check_path(rel)
+                if not REPO_URL.match(repo["url"]) or not re.fullmatch(r"[0-9a-f]{40,64}", repo["commit"]):
+                    raise ValueError(f"bad repository for {rel}")
+            for name in manifest["packages"] + manifest["aur"]:
+                if not PACKAGE_NAME.match(name):
+                    raise ValueError(f"bad package name {name!r}")
+            for name in manifest["extensions"]:
+                if not EXTENSION_NAME.match(name):
+                    raise ValueError(f"bad extension name {name!r}")
+        except (KeyError, TypeError, ValueError) as error:
+            raise Failure(f"{label} is damaged: {error}")
+        return cls(manifest, contents)
+
+
+def check_path(rel):
+    path = PurePosixPath(rel)
+    if not rel or path.is_absolute() or ".." in path.parts or str(path) != rel or "\0" in rel:
+        raise Failure(f"refusing an unsafe path in the saved setup: {rel!r}")
+    if any(rel == p or rel.startswith(p + "/") for p in PROTECTED):
+        raise Failure(f"refusing to write {rel}: maison never touches credentials")
+
+
+# ------------------------------------------------------------------------ save
+
+def published_repo(path):
+    """Address and commit of an unmodified, pushed checkout, or None."""
+    if path.is_symlink() or not (path / ".git").exists():
+        return None
+    url = run("git", "-C", path, "remote", "get-url", "origin").stdout.strip()
+    commit = run("git", "-C", path, "rev-parse", "HEAD").stdout.strip()
+    status = run("git", "-C", path, "status", "--porcelain")
+    pushed = run("git", "-C", path, "branch", "-r", "--contains", "HEAD").stdout.strip()
+    if not REPO_URL.match(url) or not commit or status.returncode or status.stdout.strip() or not pushed:
+        return None
+    if re.match(r"^https://[^/]*@", url):
+        return None  # an address with a login in it
+    return {"url": url, "commit": commit}
+
+
+def collect(machine, config):
+    files, links, repos, contents = {}, {}, {}, {}
+
+    for pattern in config["repos"]:
+        for match in glob.glob(str(machine.home / pattern)):
+            repo = published_repo(Path(match))
+            if repo:
+                repos[Path(match).relative_to(machine.home).as_posix()] = repo
+
+    def visit(path):
+        rel = path.relative_to(machine.home).as_posix()
+        if rel in repos or matches(rel, config["exclude"]) or any(
+                rel == p or rel.startswith(p + "/") for p in PROTECTED):
+            return
+        if path.is_symlink():
+            links[rel] = os.readlink(path)
+        elif path.is_dir():
+            try:
+                children = sorted(path.iterdir())
+            except PermissionError:
+                warn(f"can't read {rel}, leaving it out")
+                return
+            for child in children:
+                visit(child)
+        elif path.is_file():
+            if path.stat().st_size > MAX_FILE:
+                warn(f"{rel} is over {MAX_FILE // 1024 // 1024} MB, leaving it out")
+                return
+            try:
+                contents[rel] = path.read_bytes()
+            except PermissionError:
+                warn(f"can't read {rel}, leaving it out")
+                return
+            files[rel] = {"mode": f"{path.stat().st_mode & 0o777:o}"}
+
+    for pattern in config["include"] + config["hardware"]["files"]:
+        for match in sorted(glob.glob(str(machine.home / pattern), include_hidden=True)):
+            visit(Path(match))
+
+    manifest = {
+        "format": FORMAT,
+        "home": str(machine.home),
+        "files": files,
+        "links": links,
+        "repos": repos,
+        "hardware": config["hardware"],
+        "theme": machine.theme(),
+        "omarchy": None, "gsettings": {}, "packages": [], "aur": [], "extensions": [],
+    }
+    if machine.live:
+        manifest["omarchy"] = run("omarchy", "version").stdout.strip() or None
+        manifest["gsettings"] = machine.gsettings(config["gsettings"])
+        manifest["packages"] = lines_of("pacman", "-Qqen")
+        manifest["aur"] = lines_of("pacman", "-Qqem")
+        manifest["extensions"] = sorted(e for e in lines_of("code", "--list-extensions") if EXTENSION_NAME.match(e))
+    return Bundle(manifest, contents)
+
+
+def find_secrets(bundle, allowed):
+    found = []
+    for rel, data in sorted(bundle.contents.items()):
+        if matches(rel, allowed):
+            continue
+        for number, line in enumerate(data.decode("utf-8", "ignore").splitlines(), 1):
+            kind = next((kind for kind, pattern in SECRET_PATTERNS if pattern.search(line)), None)
+            if kind:
+                found.append((rel, number, kind))
+    return found
+
+
+def prepare_save(machine, args):
+    config = machine.config()
+    bundle = collect(machine, config)
+    secrets = find_secrets(bundle, config["allow_secrets"])
+    if secrets:
+        say("These look like they hold a secret:")
+        for rel, number, kind in secrets:
+            say(f"  ~/{rel}:{number}  ({kind})")
+        if not args.skip_flagged:
+            raise Failure(
+                "nothing was saved. Leave these files out with --skip-flagged, or, if they are safe, "
+                "add them to allow_secrets in ~/.config/maison/maison.toml")
+        for rel in {rel for rel, _, _ in secrets}:
+            del bundle.contents[rel], bundle.manifest["files"][rel]
+        say("Leaving those files out.")
+    if not bundle.contents:
+        raise Failure("found nothing to save")
+    return bundle
+
+
+def describe(bundle):
+    m = bundle.manifest
+    say(f"  {len(m['files'])} files, {len(m['links'])} links")
+    say(f"  {len(m['repos'])} plugins, themes and tools to download again from Git")
+    say(f"  {len(m['packages'])} packages, {len(m['aur'])} from the AUR, {len(m['extensions'])} VS Code extensions")
+    if m["theme"]:
+        say(f"  theme: {m['theme']}")
+
+
+def cmd_save(machine, args):
+    bundle = prepare_save(machine, args)
+    target = Path(args.file).expanduser()
+    if target.is_dir():
+        raise Failure(f"{target} is a folder; give a file name")
+    if target.exists() and not confirm(f"Replace {target}?", args.yes):
+        raise Failure("nothing was saved")
+    bundle.write_file(target)
+    say(f"Saved to {target} ({target.stat().st_size / 1024 / 1024:.1f} MB):")
+    describe(bundle)
+
+
+# ------------------------------------------------------------------------ load
+
+class Plan:
+    def __init__(self, machine, bundle, args):
+        self.machine, self.bundle = machine, bundle
+        m = bundle.manifest
+        hardware = m.get("hardware") or {}
+        self.new, self.changed, self.same, self.skipped = [], [], [], []
+        self.data = {}
+
+        for rel in sorted(bundle.contents):
+            if not args.include_hardware and matches(rel, hardware.get("files", [])):
+                self.skipped.append(rel)
+                continue
+            target = machine.home / rel
+            current = target.read_bytes() if target.is_file() else None
+            data = self.adapt(bundle.contents[rel])
+            if not args.include_hardware:
+                for rule in hardware.get("text", []):
+                    text = rule["text"].encode()
+                    if rule["file"] == rel and not (current and text in current):
+                        data = data.replace(text, b"")
+            self.data[rel] = data
+            mode = int(m["files"][rel]["mode"], 8) & 0o777
+            if current is None and not target.is_symlink():
+                self.new.append(rel)
+            elif target.is_symlink() or current != data or target.stat().st_mode & 0o777 != mode:
+                self.changed.append(rel)
+            else:
+                self.same.append(rel)
+
+        self.links = {}
+        for rel, link in sorted(m["links"].items()):
+            link = self.adapt(link.encode()).decode()
+            path = machine.home / rel
+            if not (path.is_symlink() and os.readlink(path) == link):
+                if path.is_dir() and not path.is_symlink():
+                    warn(f"~/{rel} is a folder here and a link in the saved setup; leaving it alone")
+                    continue
+                self.links[rel] = link
+
+        self.repos = {rel: repo for rel, repo in m["repos"].items() if not os.path.lexists(machine.home / rel)}
+        self.packages, self.aur, self.extensions, self.settings = [], [], [], {}
+        self.unavailable, self.theme = [], None
+        if machine.live:
+            if not args.no_packages:
+                self.plan_packages(m, hardware.get("packages", []), args.include_hardware)
+            now = machine.gsettings(m["gsettings"])
+            self.settings = {k: v for k, v in m["gsettings"].items() if k in now and now[k] != v}
+            if m.get("theme") and m["theme"] != machine.theme():
+                self.theme = m["theme"]
+
+    def adapt(self, data):
+        """Point paths at this machine's home folder."""
+        old, new = self.bundle.manifest["home"].encode(), str(self.machine.home).encode()
+        if old == new:
+            return data
+        try:
+            data.decode()
+        except UnicodeDecodeError:
+            return data
+        return re.sub(re.escape(old) + rb"(?![\w.-])", lambda _: new, data)
+
+    def plan_packages(self, m, hardware, include_hardware):
+        installed = set(lines_of("pacman", "-Qq"))
+        available = set(lines_of("pacman", "-Slq"))
+
+        def wanted(names):
+            return [n for n in names if n not in installed and (include_hardware or not matches(n, hardware))]
+
+        for name in wanted(m["packages"]):
+            (self.packages if name in available else self.unavailable).append(name)
+        self.aur = wanted(m["aur"])
+        have = {e.lower() for e in lines_of("code", "--list-extensions")}
+        if shutil.which("code") or "visual-studio-code-bin" in self.packages:
+            self.extensions = [e for e in m["extensions"] if e.lower() not in have]
+
+    def empty(self):
+        return not (self.new or self.changed or self.links or self.repos or self.packages or self.aur
+                    or self.extensions or self.settings or self.theme)
+
+    def show(self, diff):
+        def listing(title, names):
+            if names:
+                say(f"\n{title} ({len(names)}):")
+                for name in names:
+                    say(f"  {name}")
+
+        listing("New files", [f"~/{r}" for r in self.new])
+        listing("Files to replace", [f"~/{r}" for r in self.changed])
+        if diff:
+            for rel in self.changed:
+                self.show_diff(rel)
+        listing("Links", [f"~/{r} -> {t}" for r, t in self.links.items()])
+        listing("Download from Git", [f"~/{r}  from {x['url']}" for r, x in self.repos.items()])
+        listing("Install packages", self.packages)
+        listing("Install from the AUR", self.aur)
+        listing("Install VS Code extensions", self.extensions)
+        listing("Packages not found in this machine's repositories, skipped", self.unavailable)
+        listing("Desktop settings", [f"{k} = {v}" for k, v in self.settings.items()])
+        if self.theme:
+            say(f"\nTheme: {self.theme}")
+        listing("Tied to the other machine's hardware, skipped (--include-hardware loads them)",
+                [f"~/{r}" for r in self.skipped])
+        say(f"\n{len(self.same)} files are already the same.")
+
+        code = [r for r in self.new + self.changed if runs_code(r, self.data[r])]
+        if code or self.repos or self.packages or self.aur or self.extensions:
+            say("\nThis setup can run code on your computer. Only load one from someone you trust.")
+            listing("Files that run code", [f"~/{r}" for r in code])
+
+    def show_diff(self, rel):
+        target = self.machine.home / rel
+        try:
+            old = target.read_text().splitlines()
+            new = self.data[rel].decode().splitlines()
+        except (UnicodeDecodeError, OSError):
+            return
+        say()
+        for line in difflib.unified_diff(old, new, f"~/{rel} (now)", f"~/{rel} (saved)", lineterm=""):
+            say(line)
+
+
+def runs_code(rel, data):
+    path = PurePosixPath(rel)
+    return (data.startswith(b"#!") or path.suffix in (".lua", ".qml", ".js", ".sh", ".desktop", ".service")
+            or path.name in (".bashrc", ".bash_profile", ".profile") or "/hooks/" in rel or "/uwsm/" in rel)
+
+
+def safe_target(machine, rel):
+    """The path to write, refusing one that a linked folder leads out of home."""
+    check_path(rel)
+    target = machine.home / rel
+    parent = target.parent.resolve()
+    if parent != machine.home and machine.home not in parent.parents:
+        raise Failure(f"~/{rel} is in a folder that links outside your home; nothing was written there")
+    check_path((parent / target.name).relative_to(machine.home).as_posix())
+    if target.is_dir() and not target.is_symlink():
+        raise Failure(f"~/{rel} is a folder here and a file in the saved setup")
+    return target
+
+
+def put_file(target, data, mode):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=target.parent, prefix=".maison-")
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+        os.chmod(temporary, mode)
+        os.replace(temporary, target)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+
+
+def put_link(target, link):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.unlink(missing_ok=True)
+    target.symlink_to(link)
+
+
+def back_up(machine, plan):
+    folder = machine.state / "backups" / time.strftime("%Y%m%d-%H%M%S")
+    count = 1
+    while folder.exists():
+        count += 1
+        folder = folder.with_name(f"{folder.name.split('.')[0]}.{count}")
+    folder.mkdir(parents=True, mode=0o700)
+    record = {"created": [], "files": [], "links": {}, "repos": sorted(plan.repos),
+              "gsettings": machine.gsettings(plan.settings) if machine.live else {},
+              "theme": machine.theme() if plan.theme else None}
+    for rel in plan.new + plan.changed + list(plan.links):
+        source = safe_target(machine, rel)
+        if source.is_symlink():
+            record["links"][rel] = os.readlink(source)
+        elif source.is_file():
+            saved = folder / "home" / rel
+            saved.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, saved)
+            record["files"].append(rel)
+        else:
+            record["created"].append(rel)
+    (folder / "backup.json").write_text(json.dumps(record, indent=2))
+    return folder
+
+
+def clone(url, commit, target):
+    quiet = {"GIT_TERMINAL_PROMPT": "0", "GIT_SSH_COMMAND": "ssh -o BatchMode=yes"}
+    addresses = [url]
+    github = re.match(r"^(?:git@github\.com:|ssh://git@github\.com/)(.+)$", url)
+    if github:  # a new machine may not have an SSH key yet
+        addresses.append(f"https://github.com/{github.group(1)}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    for address in addresses:
+        login = ["-c", "credential.helper=!gh auth git-credential"] if address.startswith("https://github.com/") else []
+        if run("git", *login, "clone", "--quiet", "--", address, target, env=quiet).returncode == 0:
+            if run("git", "-C", target, "reset", "--hard", "--quiet", commit).returncode:
+                warn(f"{target.name}: the saved commit is gone, using the latest instead")
+            return True
+        shutil.rmtree(target, ignore_errors=True)
+    return False
+
+
+def install(command, names, problems, label):
+    if names:
+        say(f"\nInstalling {label}...")
+        # Not captured: these ask for a password and show progress.
+        try:
+            code = subprocess.run([*command, *names]).returncode
+        except FileNotFoundError:
+            code = 127
+        if code:
+            problems.append(f"some {label} did not install: {' '.join(names)}")
+
+
+def apply(machine, plan):
+    problems = []
+    folder = back_up(machine, plan)
+    say(f"\nBacked up what will change to {folder}")
+
+    install(["omarchy", "pkg", "add"], plan.packages, problems, "packages")
+    install(["omarchy", "pkg", "aur", "add"], plan.aur, problems, "AUR packages")
+
+    for rel, repo in plan.repos.items():
+        say(f"Downloading ~/{rel}")
+        if not clone(repo["url"], repo["commit"], safe_target(machine, rel)):
+            problems.append(f"could not download ~/{rel} from {repo['url']}")
+
+    for rel in plan.new + plan.changed:
+        put_file(safe_target(machine, rel), plan.data[rel], int(plan.bundle.manifest["files"][rel]["mode"], 8) & 0o777)
+    for rel, link in plan.links.items():
+        put_link(safe_target(machine, rel), link)
+
+    for extension in plan.extensions:
+        if run("code", "--install-extension", extension).returncode:
+            problems.append(f"could not install the VS Code extension {extension}")
+
+    if machine.live:
+        refresh(plan.settings, plan.theme, problems)
+        problems += missing_programs(machine, plan)
+    return problems
+
+
+def refresh(settings, theme, problems):
+    for name, value in settings.items():
+        if len(name.split()) != 2 or run("gsettings", "set", *name.split(), value).returncode:
+            problems.append(f"could not set {name}")
+        elif name.endswith("cursor-theme"):
+            run("hyprctl", "setcursor", value.strip("'"), "24")
+    if theme and run("omarchy", "theme", "set", theme).returncode:
+        problems.append(f"could not set the theme {theme}")
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        run("hyprctl", "reload")
+        time.sleep(1)
+        errors = run("hyprctl", "configerrors").stdout.strip()
+        if errors:
+            problems.append(f"Hyprland reports config errors:\n{errors}")
+
+
+def missing_programs(machine, plan):
+    """Launchers whose program isn't here, for apps installed outside packages."""
+    missing = []
+    for rel in plan.new + plan.changed:
+        if rel.endswith(".desktop") and "/applications/" in rel:
+            found = re.search(r"^Exec=\"?([^\s\"]+)", plan.data[rel].decode("utf-8", "ignore"), re.M)
+            if found and not shutil.which(found.group(1)):
+                missing.append(f"{PurePosixPath(rel).stem} needs {found.group(1)}, which isn't installed")
+    return missing
+
+
+def load(machine, bundle, args):
+    m = bundle.manifest
+    if machine.live:
+        here = run("omarchy", "version").stdout.strip()
+        if m.get("omarchy") and here and here != m["omarchy"]:
+            warn(f"this setup is from Omarchy {m['omarchy']}, and this is {here}; some settings may not fit")
+    plan = Plan(machine, bundle, args)
+    plan.show(args.diff)
+    if plan.empty():
+        say("Nothing to change.")
+        return 0
+    if args.dry_run:
+        say("Dry run: nothing was changed.")
+        return 0
+    if not confirm("\nLoad this setup?", args.yes):
+        say("Nothing was changed.")
+        return 1
+    problems = apply(machine, plan)
+    if problems:
+        say("\nLoaded, with problems:")
+        for problem in problems:
+            say(f"  - {problem}")
+    else:
+        say("\nLoaded.")
+    say("Log out and back in for everything to take effect. To go back: maison undo")
+    return 1 if problems else 0
+
+
+def cmd_load(machine, args):
+    return load(machine, Bundle.read_file(args.file), args)
+
+
+def cmd_undo(machine, args):
+    folders = sorted((machine.state / "backups").glob("*/backup.json"))
+    if not folders:
+        raise Failure("there is no load to undo")
+    folder = folders[-1].parent
+    record = json.loads(folders[-1].read_text())
+    say(f"Undoing the load of {folder.name}: putting back {len(record['files']) + len(record['links'])} "
+        f"files and removing {len(record['created'])} it added. Changes made to them since are lost.")
+    if not confirm("Undo it?", args.yes):
+        say("Nothing was changed.")
+        return 1
+    for rel in record["created"]:
+        safe_target(machine, rel).unlink(missing_ok=True)
+    for rel in record["files"]:
+        saved = folder / "home" / rel
+        put_file(safe_target(machine, rel), saved.read_bytes(), saved.stat().st_mode & 0o777)
+    for rel, link in record["links"].items():
+        put_link(safe_target(machine, rel), link)
+    problems = []
+    if machine.live:
+        refresh(record["gsettings"], record["theme"], problems)
+    folder.rename(folder.with_name(folder.name + ".undone"))
+    (folder.with_name(folder.name + ".undone") / "backup.json").rename(
+        folder.with_name(folder.name + ".undone") / "undone.json")
+    for problem in problems:
+        warn(problem)
+    say("Undone. Installed packages and extensions were left in place.")
+    if record["repos"]:
+        say("So were these downloads: " + ", ".join(f"~/{r}" for r in record["repos"]))
+    return 1 if problems else 0
+
+
+def cmd_config(machine, args):
+    path = machine.config_path
+    if path.exists():
+        say(f"{path} already exists; edit it to change what is saved.")
+        return 0
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(default_config())
+    say(f"Created {path}; edit it to change what is saved.")
+    return 0
+
+
+# ---------------------------------------------------------------------- remote
+
+def check_remote(name):
+    if not REMOTE_NAME.match(name):
+        raise Failure(f"{name!r} isn't a GitHub repo; use the form org/repo")
+    if not shutil.which("gh"):
+        raise Failure("the GitHub command-line tool, gh, is not installed")
+    if run("gh", "auth", "status", "--hostname", "github.com").returncode:
+        raise Failure("you're not signed in to GitHub; run: gh auth login")
+
+
+def github(*args, cwd=None):
+    return run("git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential", *args,
+               check=True, cwd=cwd, env={"GIT_TERMINAL_PROMPT": "0"})
+
+
+def visibility(name):
+    result = run("gh", "repo", "view", name, "--json", "visibility", "--jq", ".visibility")
+    if result.returncode == 0:
+        return result.stdout.strip().lower()
+    if "could not resolve to a repository" in result.stderr.lower():
+        return None
+    raise Failure(f"can't look up {name}: {result.stderr.strip()}")
+
+
+def cmd_remote_save(machine, args):
+    check_remote(args.repo)
+    bundle = prepare_save(machine, args)
+    seen = visibility(args.repo)
+    if seen == "public" and not args.public:
+        raise Failure(f"{args.repo} is public, so anyone could read your settings. Add --public if you want that")
+    if seen is None:
+        kind = "public" if args.public else "private"
+        if not confirm(f"{args.repo} doesn't exist, or you can't see it. Create it as a {kind} repo?", args.yes):
+            raise Failure("nothing was saved")
+        run("gh", "repo", "create", args.repo, f"--{kind}", check=True)
+
+    with tempfile.TemporaryDirectory(prefix="maison-") as temporary:
+        folder = Path(temporary) / "repo"
+        github("clone", "--quiet", "--", f"https://github.com/{args.repo}.git", folder)
+        others = [p for p in folder.iterdir() if p.name != ".git"]
+        if others and not (folder / MANIFEST).is_file():
+            raise Failure(f"{args.repo} already holds something else; use an empty repo")
+        bundle.write_folder(folder)
+        # Forced, so a personal ignore file can't drop part of the setup.
+        run("git", "add", "--all", "--force", cwd=folder, check=True)
+        if run("git", "diff", "--cached", "--quiet", cwd=folder).returncode == 0:
+            say(f"{args.repo} is already up to date.")
+            return 0
+        run("git", "commit", "--quiet", "-m", args.message or "Save setup with maison", cwd=folder, check=True)
+        github("push", "--quiet", "origin", "HEAD", cwd=folder)
+    say(f"Saved to https://github.com/{args.repo}:")
+    describe(bundle)
+    return 0
+
+
+def cmd_remote_load(machine, args):
+    check_remote(args.repo)
+    with tempfile.TemporaryDirectory(prefix="maison-") as temporary:
+        folder = Path(temporary) / "repo"
+        github("clone", "--quiet", "--depth", "1", "--", f"https://github.com/{args.repo}.git", folder)
+        bundle = Bundle.read_folder(folder, args.repo)
+    return load(machine, bundle, args)
+
+
+# ------------------------------------------------------------------------- cli
+
+def parser():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("-y", "--yes", action="store_true", help="don't ask before going ahead")
+    common.add_argument("--home", metavar="DIR", help="use another home folder; only files are touched")
+
+    saving = argparse.ArgumentParser(add_help=False)
+    saving.add_argument("--skip-flagged", action="store_true", help="leave out files that seem to hold a secret")
+
+    loading = argparse.ArgumentParser(add_help=False)
+    loading.add_argument("-n", "--dry-run", action="store_true", help="only show what would change")
+    loading.add_argument("--diff", action="store_true", help="show the changes inside each file")
+    loading.add_argument("--no-packages", action="store_true", help="don't install packages or extensions")
+    loading.add_argument("--include-hardware", action="store_true",
+                         help="also load monitor layout, drivers and other hardware settings")
+
+    top = argparse.ArgumentParser(prog="maison", description="Save an Omarchy setup and load it on another machine.")
+    top.add_argument("--version", action="version", version=f"maison {VERSION}")
+    commands = top.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    def add(group, name, function, parents, about):
+        command = group.add_parser(name, parents=[common, *parents], help=about, description=about)
+        command.set_defaults(function=function)
+        return command
+
+    add(commands, "save", cmd_save, [saving], "Save this setup to a file").add_argument("file")
+    add(commands, "load", cmd_load, [loading], "Load a setup from a file").add_argument("file")
+    remote = commands.add_parser("remote", help="Save to or load from a GitHub repo")
+    remotes = remote.add_subparsers(dest="remote", required=True, metavar="COMMAND")
+    saver = add(remotes, "save", cmd_remote_save, [saving], "Save this setup to a GitHub repo")
+    saver.add_argument("repo", metavar="ORG/REPO")
+    saver.add_argument("--public", action="store_true", help="allow a public repo")
+    saver.add_argument("-m", "--message", help="commit message")
+    add(remotes, "load", cmd_remote_load, [loading], "Load a setup from a GitHub repo").add_argument(
+        "repo", metavar="ORG/REPO")
+    add(commands, "undo", cmd_undo, [], "Put back the files the last load changed")
+    add(commands, "config", cmd_config, [], "Create a settings file, to change what is saved")
+    return top
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    try:
+        return args.function(Machine(args.home), args) or 0
+    except Failure as failure:
+        print(f"maison: {failure}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nmaison: stopped", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
