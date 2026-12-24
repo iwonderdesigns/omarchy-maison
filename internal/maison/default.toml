@@ -1,5 +1,5 @@
-# What maison saves. To change it, copy this file to ~/.config/maison/maison.toml
-# and edit the copy: it replaces this one completely.
+# What maison saves. To change it, run "maison config" and edit the copy it makes in
+# ~/.config/maison/maison.toml: that replaces this one completely.
 #
 # Every path is relative to your home folder. Folders are saved with everything
 # in them, and * works as in the shell.

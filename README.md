@@ -13,20 +13,18 @@ maison config                     # create a settings file, to change what is sa
 
 ## Install
 
-Needs Python 3.11 or newer and Git, plus the GitHub CLI (`gh`) for the `remote` commands.
-
-From the latest release, one file that needs nothing else:
+For Omarchy and Arch Linux, on x86_64 and ARM (aarch64). This downloads the package for your computer from the latest release and installs it with pacman:
 
 ```bash
-gh release download --repo iwonderdesigns/omarchy-maison --pattern maison --dir ~/.local/bin --clobber
-chmod +x ~/.local/bin/maison
+arch=$(uname -m)
+url=$(curl -fsSL https://api.github.com/repos/iwonderdesigns/omarchy-maison/releases/latest |
+  grep -o "https://[^\"]*-$arch\.pkg\.tar\.zst")
+curl -fLO --output-dir /tmp "$url" && sudo pacman -U "/tmp/${url##*/}"
 ```
 
-Or from a clone:
+Run it again to update. To remove it: `sudo pacman -R omarchy-maison`.
 
-```bash
-ln -s "$PWD/maison" ~/.local/bin/maison
-```
+The `remote` commands also need the GitHub CLI: `omarchy pkg add github-cli`, then `gh auth login`.
 
 The other machine needs Omarchy installed first, ideally the same version.
 
@@ -63,12 +61,17 @@ Not saved: passwords, sign-ins, browser profiles, SSH keys, logs, caches and bac
 
 ## Development
 
+Needs Go 1.25 or newer. The packages also need `makepkg`, which comes with Arch's `base-devel`.
+
 ```bash
-python3 tests/test_maison.py      # run the tests
-scripts/build.sh                  # test, then build dist/maison and its checksum
+go run ./cmd/maison --help
+go test ./...
+scripts/build.sh                  # test, then build binaries and packages for both architectures
 scripts/release.sh minor --dry-run
 scripts/release.sh minor --push   # tag, push and publish a GitHub release
 ```
+
+The list of what gets saved is in `internal/maison/default.toml`, and is built into the binary.
 
 `release.sh` takes `patch`, `minor`, `major` or an exact version. It updates the version and `CHANGELOG.md`, builds, commits and tags. Without `--push`, everything stays on your machine.
 

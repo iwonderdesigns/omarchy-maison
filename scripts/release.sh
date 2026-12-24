@@ -1,7 +1,7 @@
 #!/bin/bash
-# Cut a release: set VERSION in maison, add a CHANGELOG.md section listing the
+# Cut a release: set the version in version.go, add a CHANGELOG.md section listing the
 # commits since the last tag, build, commit, and tag vX.Y.Z. With --push, also
-# push and publish a GitHub release with the built file.
+# push and publish a GitHub release with the binaries and Arch packages.
 #
 # Usage: scripts/release.sh <patch|minor|major|X.Y.Z> [--push] [--dry-run]
 set -euo pipefail
@@ -22,7 +22,8 @@ for arg in "$@"; do
 done
 [[ -n $bump ]] || usage
 
-version() { sed -n -E 's/^VERSION = "(.*)"$/\1/p' maison; }
+source=internal/maison/version.go
+version() { sed -n -E 's/^const Version = "(.*)"$/\1/p' "$source"; }
 current=$(version)
 [[ $current =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || fail "version '$current' is not X.Y.Z"
 major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]} patch=${BASH_REMATCH[3]}
@@ -64,7 +65,7 @@ restore() { git reset -q; git checkout -q -- .; [[ -n $had_changelog ]] || rm -f
 had_changelog=$(git ls-files CHANGELOG.md)
 trap restore ERR
 
-sed -i -E "s/^VERSION = \".*\"$/VERSION = \"$next\"/" maison
+sed -i -E "s/^const Version = \".*\"$/const Version = \"$next\"/" "$source"
 [[ $(version) == "$next" ]]
 
 {
@@ -82,7 +83,7 @@ mv CHANGELOG.md.new CHANGELOG.md
 
 scripts/build.sh
 
-git add maison CHANGELOG.md
+git add "$source" CHANGELOG.md
 git commit -q -m "Release $tag"
 trap - ERR
 git tag -a "$tag" -m "Release $tag"
@@ -90,9 +91,9 @@ echo "Committed and tagged $tag"
 
 if (( push )); then
   git push --atomic origin main "$tag"
-  gh release create "$tag" dist/maison dist/maison.sha256 --verify-tag --title "$tag" --notes "$notes"
+  gh release create "$tag" dist/* --verify-tag --title "$tag" --notes "$notes"
 else
   echo "Publish with:"
   echo "  git push --atomic origin main $tag"
-  echo "  gh release create $tag dist/maison dist/maison.sha256 --verify-tag --title $tag --generate-notes"
+  echo "  gh release create $tag dist/* --verify-tag --title $tag --generate-notes"
 fi

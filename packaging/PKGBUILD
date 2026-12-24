@@ -1,0 +1,19 @@
+# Maintainer: iwonderdesigns
+# Packages the binary scripts/build.sh made; run that rather than makepkg.
+pkgname=omarchy-maison
+pkgver=${MAISON_VERSION:?run scripts/build.sh}
+pkgrel=1
+pkgdesc="Save an Omarchy setup to a file or a GitHub repo, and load it on another machine"
+arch=('x86_64' 'aarch64')
+url="https://github.com/iwonderdesigns/omarchy-maison"
+license=('MIT')
+depends=('git' 'diffutils')
+optdepends=('github-cli: save to and load from GitHub')
+options=('!strip' '!debug')
+
+package() {
+  install -Dm755 "$MAISON_ROOT/dist/maison-linux-$CARCH" "$pkgdir/usr/bin/maison"
+  install -Dm644 "$MAISON_ROOT/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "$MAISON_ROOT/packaging/LICENSE.toml" "$pkgdir/usr/share/licenses/$pkgname/LICENSE.toml"
+  install -Dm644 "$MAISON_ROOT/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

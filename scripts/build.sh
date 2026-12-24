@@ -1,30 +1,59 @@
 #!/bin/bash
-# Build dist/maison, a single file with the default config inside, and its
-# checksum. Runs the tests on the source and again on the built file.
+# Test, then build maison for x86_64 and aarch64 into dist/: the plain binaries,
+# an Arch Linux package for each, and their checksums. Needs Go, and makepkg for
+# the packages.
 #
 # Usage: scripts/build.sh
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+root=$PWD
+version=$(sed -n -E 's/^const Version = "(.*)"$/\1/p' internal/maison/version.go)
+[[ -n $version ]] || { echo "build: no version in version.go" >&2; exit 1; }
 
-python3 tests/test_maison.py
+go vet ./...
+go test -count=1 ./...
 
 rm -rf dist
 mkdir dist
-python3 - <<'PY'
-import tomllib
-from pathlib import Path
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
 
-config = Path("maison.default.toml").read_text()
-tomllib.loads(config)
-source = Path("maison").read_text()
-marker = "\nDEFAULT_CONFIG = None\n"
-if source.count(marker) != 1:
-    raise SystemExit("build: can't find where the default config goes in maison")
-Path("dist/maison").write_text(source.replace(marker, f"\nDEFAULT_CONFIG = {config!r}\n"))
-PY
-chmod +x dist/maison
+build() {
+  local goarch=$1 carch=$2
+  # Static, so one binary runs on any release of the system.
+  CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -trimpath -ldflags "-s -w" -o "dist/maison-linux-$carch" ./cmd/maison
 
-MAISON=dist/maison python3 tests/test_maison.py
-(cd dist && sha256sum maison > maison.sha256)
-echo "Built dist/maison ($(dist/maison --version))"
+  mkdir -p "$work/$carch"
+  cp packaging/PKGBUILD "$work/$carch/"
+  cat >"$work/$carch/makepkg.conf" <<CONF
+source /etc/makepkg.conf
+CARCH=$carch
+CHOST=$carch-unknown-linux-gnu
+PKGEXT=.pkg.tar.zst
+PKGDEST=$root/dist
+PACKAGER="iwonderdesigns"
+# makepkg would publish the name of every package installed on this computer.
+run_pacman() { :; }
+CONF
+  # Each in a folder of its own, so both can run at once. Dependencies are for the machine that installs it, not this one.
+  (cd "$work/$carch" && env -u PKGDEST -u PKGEXT -u PACKAGER -u CARCH MAISON_VERSION=$version MAISON_ROOT=$root \
+    makepkg --config "$work/$carch/makepkg.conf" --nodeps --force >"$work/$carch/log" 2>&1) ||
+    { cat "$work/$carch/log" >&2; return 1; }
+}
+
+build amd64 x86_64 & x86=$!
+build arm64 aarch64 & arm=$!
+wait $x86
+wait $arm
+
+for package in dist/*.pkg.tar.zst; do
+  if bsdtar -xOf "$package" .BUILDINFO | grep -q '^installed'; then
+    echo "build: $package lists this computer's packages" >&2
+    exit 1
+  fi
+done
+
+(cd dist && sha256sum maison-linux-* ./*.pkg.tar.zst | sed 's|\./||' >sha256sums.txt)
+echo "Built maison $version:"
+ls -lh dist | awk 'NR > 1 { print "  " $9 " (" $5 ")" }'
